@@ -69,6 +69,8 @@ el despliegue y la configuración para Windows 10 CMD y PowerShell.
 | `INTERNAL_SERVICE_CREDENTIALS` | Sí | JSON con consumidores, hashes SHA-256, permisos y estado |
 | `CORS_ORIGINS` | Sí | Lista separada por comas de orígenes permitidos |
 | `APP_ENV` | No | `development`, `test` o `production` |
+| `SERVICE_NAME` | No | Nombre que aparece en los logs estructurados |
+| `LOG_LEVEL` | No | Nivel de logging (`DEBUG`, `INFO`, `WARNING`, `ERROR` o `CRITICAL`) |
 
 ## Health checks
 
@@ -89,3 +91,7 @@ pytest -q
 - JWT para autenticación
 - Argon2id para hashing de contraseñas
 - Nginx como gateway de entrada
+- Logs JSON a `stdout`, correlacionados con `X-Request-ID`
+
+La integración ELK, Filebeat, despliegue privado y operación se documentan en
+[observability/README.md](observability/README.md).

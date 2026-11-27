@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -9,6 +10,7 @@ from fastapi import HTTPException, status
 from jwt import InvalidTokenError
 
 from app.config import settings
+from app.logging_config import log_event
 
 HASHTER = PasswordHasher()
 FAILED_LOGINS: dict[str, dict[str, Any]] = {}
@@ -35,10 +37,24 @@ def decode_access_token(token: str) -> str:
     try:
         payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
     except InvalidTokenError as exc:
+        log_event(
+            logging.WARNING,
+            "authentication_failed",
+            "JWT validation failed",
+            outcome="failure",
+            reason="invalid_or_expired_token",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token inválido o expirado") from exc
 
     subject = payload.get("sub")
     if not subject:
+        log_event(
+            logging.WARNING,
+            "authentication_failed",
+            "JWT validation failed",
+            outcome="failure",
+            reason="missing_subject",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token inválido o expirado")
     return str(subject)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from collections.abc import Iterable
 from typing import Any
 
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
+from app.logging_config import log_event
 from app.models import Usuario
 from app.security import decode_access_token
 
@@ -24,14 +26,36 @@ def get_current_user(
     db: Session = Depends(get_db),
 ) -> Usuario:
     if credentials is None:
+        log_event(
+            logging.WARNING,
+            "authentication_failed",
+            "Protected endpoint requires a JWT",
+            outcome="failure",
+            reason="missing_token",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token requerido")
 
     email = decode_access_token(credentials.credentials)
     user = db.query(Usuario).filter(Usuario.email == email).first()
     if user is None:
+        log_event(
+            logging.WARNING,
+            "authentication_failed",
+            "JWT subject is not associated with an active user",
+            outcome="failure",
+            reason="unknown_user",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token inválido o expirado")
     if not user.estado:
+        log_event(
+            logging.WARNING,
+            "authentication_failed",
+            "JWT subject is not associated with an active user",
+            outcome="failure",
+            reason="inactive_user",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales incorrectas")
+    log_event(logging.INFO, "authentication_succeeded", "JWT authentication completed", outcome="success")
     return user
 
 
@@ -99,6 +123,13 @@ def _secure_fingerprint_matches(api_key: str, configured_fingerprints: Iterable[
 def require_service_permission(permission: str):
     def dependency(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> str:
         if not x_api_key:
+            log_event(
+                logging.WARNING,
+                "service_authentication_failed",
+                "Internal service credentials are missing",
+                outcome="failure",
+                reason="missing_api_key",
+            )
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales de servicio invalidas")
 
         consumers = _load_internal_consumers()
@@ -123,11 +154,33 @@ def require_service_permission(permission: str):
                 matched = True
 
         if not matched:
+            log_event(
+                logging.WARNING,
+                "service_authentication_failed",
+                "Internal service credentials are invalid",
+                outcome="failure",
+                reason="invalid_api_key",
+            )
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Credenciales de servicio invalidas")
         if not enabled:
+            log_event(
+                logging.WARNING,
+                "authorization_failed",
+                "Internal service consumer is disabled",
+                outcome="failure",
+                reason="consumer_disabled",
+            )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Consumidor interno deshabilitado")
         if permission not in permissions:
+            log_event(
+                logging.WARNING,
+                "authorization_failed",
+                "Internal service lacks the required permission",
+                outcome="failure",
+                reason="permission_denied",
+            )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permiso insuficiente")
+        log_event(logging.INFO, "service_authentication_succeeded", "Internal service authentication completed", outcome="success")
         return consumer_id
 
     return dependency

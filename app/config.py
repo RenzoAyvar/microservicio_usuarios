@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     internal_service_credentials: str = "{}"
     app_env: str = "development"
+    log_level: str = "INFO"
+    service_name: str = "microservicio-usuarios"
 
     model_config = SettingsConfigDict(
         env_file=ROOT_DIR / ".env",

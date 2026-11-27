@@ -1,0 +1,781 @@
+ANÁLISIS Y PROPUESTA DE ADECUACIÓN PARA ELK
+==========================================
+
+1. Alcance y definición
+-----------------------
+
+En este documento, ELK se refiere a la pila de observabilidad formada por:
+
+- Elasticsearch: motor de búsqueda, agregación y almacenamiento de logs.
+- Logstash: recopilación, enriquecimiento y transformación de eventos.
+- Kibana: visualización, búsqueda, alertas y acceso operativo.
+
+ELK (Elasticsearch, Logstash y Kibana) también se denomina Elastic Stack. La
+propuesta descrita aquí contempla sus componentes administrados o desplegados
+en Amazon EKS, además de agentes de Kubernetes para recolectar logs y métricas.
+
+Este documento describe únicamente los cambios recomendados. No modifica
+código, dependencias, imágenes, configuración de despliegue ni infraestructura.
+
+2. Resumen del proyecto analizado
+---------------------------------
+
+El repositorio contiene un microservicio de usuarios implementado con:
+
+- Python 3.13 y FastAPI.
+- Uvicorn como servidor ASGI.
+- SQLAlchemy 2.0.35 y MariaDB 11.8.9.
+- JWT para autenticación de usuarios.
+- Argon2id para hashes de contraseñas.
+- API interna protegida por X-API-Key y permisos.
+- Nginx como gateway.
+- Docker Compose para ejecución local.
+- Kubernetes sobre Amazon EKS en el namespace app-pagos.
+- Amazon ECR para imágenes y un workflow de GitHub Actions para publicar imágenes.
+- Health checks /api/health, /api/live y /api/ready.
+- Evidencias de persistencia mediante un StatefulSet MariaDB y StorageClass gp3.
+
+Los endpoints relevantes son:
+
+- POST /api/auth/register
+- POST /api/auth/login
+- GET /api/users/me
+- PUT /api/users/me
+- GET /api/health
+- GET /api/live
+- GET /api/ready
+- GET /internal/users/{id_usuario}
+
+3. Situación actual de observabilidad
+-------------------------------------
+
+No existe una implementación ELK en el repositorio. Tampoco se encontró
+logging estructurado en Python ni configuración de captura centralizada.
+Uvicorn genera algunas líneas de acceso y de proceso, pero no hay campos
+consistentes de correlación, servicio, usuario, operación o duración.
+
+En Docker Compose se exponen los contenedores app, mariadb y nginx. Docker ya
+conservaría temporalmente los stdout/stderr de estos contenedores, pero no los
+envía a Elasticsearch.
+
+En Kubernetes existe el recurso users-api, users-gateway y mariadb. Los logs
+de sus contenedores quedarían disponibles con kubectl logs o en el stdout,
+pero no habría una pipeline central de Elastic.
+
+Esto implica que actualmente no se puede consultar de forma fiable:
+
+- Qué endpoint respondió con 4xx o 5xx.
+- Cuánto tardó cada solicitud.
+- Qué pod procesó una solicitud.
+- Qué consumidor interno llamó al endpoint /internal.
+- Cuántos intentos de login fallaron o cuándo se activó un bloqueo.
+- Qué cambios ocurrieron en el perfil de usuario.
+- Si el problema fue de aplicación, Nginx, MariaDB o Uvicorn.
+
+4. Objetivo de la adaptación
+----------------------------
+
+La integración debe producir observabilidad sin registrar secretos ni datos
+personales innecesarios. Su resultado esperado debe permitir:
+
+1. Identificar fallos de API y bases de datos.
+2. Correlacionar solicitudes a través de Nginx y FastAPI.
+3. Medir disponibilidad, latencia y tasa de errores.
+4. Detectar intentos de autenticación fallidos y abuso.
+5. Auditar operaciones administrativas y llamadas internas autorizadas.
+6. Crear dashboards de negocio y operación.
+7. Generar alertas tempranas.
+8. Conservar logs el tiempo necesario para operación y auditoría.
+
+El texto de los logs no debe sustituir a las pruebas ni a los health checks.
+ELK complementa a /api/live y /api/ready con contexto histórico y tendencias.
+
+5. Arquitectura recomendada
+---------------------------
+
+Flujo local con Docker Compose:
+
+app FastAPI -> stdout/stderr -> Docker logging/driver
+nginx       -> stdout/stderr -> Docker logging/driver
+mariadb     -> stdout/stderr/archivo -> Docker logging/driver
+                              |
+                              v
+                         Filebeat/Beats
+                              |
+                              v
+                      Logstash o ingest pipeline
+                              |
+                              v
+                         Elasticsearch
+                              |
+                              v
+                            Kibana
+
+Flujo recomendado en EKS:
+
+Nginx -> users-api -> MariaDB
+  |          |          |
+  v          v          v
+stdout     stdout     logs/metrics
+  |          |          |
+  +------ Node/Pod log collection ------+
+                     |
+                     v
+               Logstash or Elastic Agent
+                     |
+                     v
+               Elasticsearch
+                     |
+                     v
+                  Kibana
+
+Componentes:
+
+- Elastic Agent o Filebeat para recolectar archivos o streams de Kubernetes.
+- Elastic Agent como alternativa unificada para logs y métricas.
+- Logstash si se requieren transformaciones complejas, enriquecimientos o
+  rutas avanzadas.
+- Elasticsearch para índices de logs, métricas y alertas.
+- Kibana para consultas, dashboards, Discover y Uptime.
+
+Para este proyecto no conviene comenzar instalando una cadena compleja en el
+Pod de FastAPI. La opción prioritaria es recolectar stdout/stderr en el nodo
+de Kubernetes o con DaemonSet de Elastic Agent/Filebeat. Esto separa
+observabilidad de la lógica del microservicio.
+
+6. Alternativas de despliegue
+-----------------------------
+
+Opción A, Elastic Cloud administrado:
+
+- La carga operativa de Elasticsearch se reduce.
+- Se crea un endpoint privado o con TLS hacia el servicio.
+- Las credenciales de ingest se guardan como Secret de Kubernetes.
+- Es adecuada si la organización ya usa Elastic Cloud.
+
+Opción B, ECK dentro de EKS:
+
+- Se instala Elastic Cloud on Kubernetes (ECK).
+- Se crean recursos de Elasticsearch, Kibana y APM/Agent.
+- Permite control local de versiones, almacenamiento y red.
+- Aumenta el costo operativo y exige dimensionamiento.
+
+Opción C, Amazon OpenSearch como reemplazo compatible:
+
+- OpenSearch puede recibir logs compatibles con Elasticsearch.
+- Dashboards reemplaza parte de la experiencia de Kibana.
+- No debe asumirse compatibilidad completa de APIs, alertas y Beats sin una
+  validación específica.
+
+El diseño recomendado para este repositorio es Elastic Cloud o ECK con una
+única colección central. OpenSearch debe tratarse como una opción alternativa,
+no como un cambio automático.
+
+7. Logging estructurado de FastAPI
+---------------------------------
+
+No se recomienda registrar texto libre con print(). Se debe emitir JSON por
+stdout, una línea por evento. El runtime puede capturar stdout sin que el
+contenedor dependa de archivos locales.
+
+Campos mínimos para cada evento:
+
+- timestamp
+- service.name: microservicio-usuarios
+- service.environment: development/test/production
+- log.level
+- event.category
+- event.action
+- event.outcome
+- trace.id o request.id
+- http.request.method
+- http.request.path
+- http.request.target sin credenciales ni parámetros sensibles
+- http.response.status_code
+- http.response.duration_ms
+- client.ip
+- user.id o usuario anonimizado
+- internal.consumer_id
+- error.type
+- error.message seguro
+- kubernetes.namespace
+- kubernetes.pod.name
+- kubernetes.node.name
+
+Ejemplo conceptual de evento de acceso:
+
+{
+  "timestamp": "2026-11-24T20:11:35Z",
+  "log.level": "info",
+  "service.name": "microservicio-usuarios",
+  "event.action": "login",
+  "event.outcome": "success",
+  "http.request.method": "POST",
+  "http.request.path": "/api/auth/login",
+  "http.response.status_code": 200,
+  "http.response.duration_ms": 45,
+  "trace.id": "identificador-correlacion"
+}
+
+Ejemplo conceptual de evento fallido:
+
+{
+  "timestamp": "2026-11-24T20:12:00Z",
+  "log.level": "warning",
+  "service.name": "microservicio-usuarios",
+  "event.action": "login",
+  "event.outcome": "failure",
+  "http.request.method": "POST",
+  "http.request.path": "/api/auth/login",
+  "http.response.status_code": 401,
+  "trace.id": "identificador-correlacion"
+}
+
+No registrar:
+
+- Contraseñas.
+- password_hash.
+- JWT completo.
+- Contenido de Authorization.
+- X-API-Key completo o sus partes.
+- Huellas completas de API Key si no se consideran necesarias.
+- Email completo, teléfono, dirección o fecha de nacimiento.
+- Cuerpos completos de registro y actualización.
+- Tokens de ECR o de AWS.
+- SECRET y ConfigMap con credenciales.
+- SQL completo con datos personales.
+- Mensajes de excepción que puedan incluir secretos o datos sensibles.
+
+Para la autorización interna sí puede registrarse un identificador no secreto
+del consumidor, por ejemplo pagos-service. Para acceso de usuario puede
+registrarse un identificador interno opaco o el id_usuario, siempre con
+una política de privacidad definida.
+
+8. Middleware y trazabilidad
+----------------------------
+
+Se debe agregar un request ID generado al inicio de cada solicitud. Si llega
+un X-Request-ID válido desde Nginx o un gateway central, puede reutilizarse;
+si no, se crea uno nuevo. FastAPI debe devolver el mismo identificador en una
+cabecera como X-Request-ID.
+
+Nginx debe registrar:
+
+- request_id
+- método
+- URI sin datos sensibles
+- código de respuesta
+- bytes enviados
+- duración
+- upstream
+- dirección remota tratada según política
+
+La configuración actual bloquea /internal en el gateway. Las entradas de
+acceso deben confirmar que intentos externos a /internal son 404. Los logs
+internos del servicio pueden diferenciar que la llamada llegó por DNS de
+usuarios o por consumidor autorizado.
+
+FastAPI debe capturar excepciones y registrar una línea de error por solicitud
+fallida sin exponer detalles de implementación. Los detalles técnicos pueden
+existir en un correlator interno sin llegar al cliente.
+
+9. Eventos del dominio
+----------------------
+
+Debe existir una taxonomía estable para evitar búsquedas diferentes:
+
+- auth.register.success / auth.register.failure
+- auth.login.success
+- auth.login.failure
+- auth.login.locked
+- user.profile.read
+- user.profile.update.success / user.profile.update.failure
+- internal.status.read.success / internal.status.read.failure
+- config.startup.validated
+- database.ready / database.unavailable
+- security.api_key.invalid
+- security.api_key.disabled
+- security.permission.denied
+
+Estos eventos deben evitar datos personales. Las razones de fallo pueden ser
+códigos controlados, no mensajes libres:
+
+- duplicate_email
+- invalid_password
+- invalid_credentials
+- account_disabled
+- account_locked
+- missing_api_key
+- invalid_api_key
+- disabled_consumer
+- insufficient_permission
+- user_not_found
+- database_error
+
+No conviene registrar solo el HTTP 401; el evento debe explicar el tipo seguro
+de fallo para el dashboard.
+
+10. Instrumentación requerida
+-----------------------------
+
+El repositorio ya tiene puntos adecuados para instrumentación futura:
+
+- lifespan en app/main.py: inicio, validación de configuración y creación de
+  roles/tablas.
+- register_user: registros y errores de duplicidad.
+- login_user: éxito, credencial inválida y bloqueo.
+- get_current_user_profile y update_current_user_profile: operaciones de perfil.
+- get_internal_user_status: consumidor interno y resultado.
+- readiness: disponibilidad real de MariaDB.
+- deps.require_service_permission: autenticación y autorización interna.
+- security.register_failed_attempt y is_account_locked: abuso y bloqueos.
+
+Cambios conceptuales, sin aplicarlos ahora:
+
+1. Agregar una biblioteca de logging JSON compatible con Python.
+2. Agregar un middleware ASGI para request ID y duración.
+3. Usar logging.exception solo para stack traces seguros.
+4. Emitir eventos por punto de entrada y no para cada SQLAlchemy interno.
+5. Instrumentar Nginx en formato JSON.
+6. Publicar métricas del proceso si se instala un exporter.
+7. Activar acceso estructurado de Uvicorn.
+
+Dependencias potenciales:
+
+- python-json-logger o logging estructurado propio.
+- Prometheus FastAPI Instrumentator para métricas.
+- OpenTelemetry SDK para trazas distribuidas.
+
+Estas bibliotecas deben validarse y fijarse en requirements.txt solo después
+de decidir una herramienta oficial. No añadirlas mientras solo se documenta.
+
+11. Adaptación de Docker Compose
+--------------------------------
+
+Docker Compose puede crear una red de observabilidad y servicios ELK:
+
+- elasticsearch
+- kibana
+- logstash o elastic-agent
+- app
+- mariadb
+- nginx
+
+La propuesta no debe exponer Elasticsearch ni Kibana sin autenticación.
+En desarrollo pueden limitarse al host local. En una red compartida se debe
+usar bind address privado o firewall.
+
+Recomendaciones:
+
+- Montar volúmenes persistentes para datos de Elasticsearch.
+- Fijar versiones compatibles de Elasticsearch, Logstash y Kibana.
+- Configurar tamaños de heap dentro de los límites de memoria.
+- Deshabilitar X-Pack security solo en un entorno aislado de laboratorio.
+- Usar HTTPS y contraseña o API keys para cualquier entorno accesible.
+- Eliminar logs o índices de prueba al finalizar.
+
+Ejemplo conceptual de volúmenes:
+
+elasticsearch-data:
+  driver local
+
+El usuario debe decidir si ELK se ejecuta como parte de docker-compose.yml o
+como infraestructura externa. No se recomienda desplegar el stack completo
+junto al microservicio en producción EKS.
+
+12. Adaptación de Kubernetes
+----------------------------
+
+En EKS se recomienda ECK, Elastic Agent o Elastic Cloud. Los recursos
+necesarios serían:
+
+- Namespace monitoring o elastic-system.
+- ServiceAccount para la colección.
+- ClusterRole y ClusterRoleBinding mínimos.
+- DaemonSet de Elastic Agent/Filebeat.
+- Secret con credenciales de ingest.
+- ConfigMap con pipelines y campos ECS.
+- ConfigMap o Secret para el endpoint de Elasticsearch.
+- Service/Ingress privado para Kibana.
+
+El namespace app-pagos debe incluir etiquetas que permitan filtrar:
+
+- app.kubernetes.io/name=microservicio-usuarios
+- app.kubernetes.io/component=api
+- app.kubernetes.io/part-of=app-pagos
+- environment=production
+
+El recolector debe:
+
+- Leer los streams de contenedores o archivos soportados por Kubernetes.
+- Añadir namespace, pod, contenedor y nodo.
+- Descartar datos ya rechazados por la política de privacidad.
+- Aplicar TLS.
+- Tener rate limiting y backpressure.
+- Tener rolling update controlado.
+- Habilitar recursos requests/limits.
+
+El usuario y el equipo de infraestructura deben decidir si usar:
+
+- DaemonSet en todos los nodos.
+- Sidecar en users-api y users-gateway.
+- Log forwarding administrado por infraestructura central.
+
+El DaemonSet central es el patrón preferido por menor duplicación y menor
+impacto sobre el Pod del microservicio.
+
+13. Índices y mapeo
+-------------------
+
+En producción conviene usar data streams o índices con fecha. Ejemplo:
+
+- logs-users-api-production-*
+- logs-users-gateway-production-*
+- logs-mariadb-production-*
+- metrics-users-api-production-*
+- traces-users-api-production-*
+
+Nombres finales deben ser definidos por la organización. Evitar índices
+simples para eventos que crezcan indefinidamente.
+
+Se deben configurar:
+
+- date como tipo date.
+- status_code como integer o keyword según consultas.
+- duration_ms como long.
+- method y path como keyword.
+- mensajes de error como text con keyword.
+- request_id y trace_id como keyword.
+- campos identificadores como keyword.
+- geolocation solo si es necesario y permitido.
+
+Usar un template de index/ILM antes de la primera entrada masiva. ELK ya
+recibirá datos sin plantilla, pero el mapeo dinámico podría crear tipos
+incorrectos y dificultar agregaciones.
+
+14. Retención y ciclo de vida
+-----------------------------
+
+Una configuración inicial razonable puede ser:
+
+- Logs operativos: 30 días de hot, 30-60 días de warm, eliminación a 90 días.
+- Logs de seguridad: según política interna, normalmente 90-365 días.
+- Métricas agregadas: 13 meses si la organización lo permite.
+- Auditoría: período definido por cumplimiento, con acceso restringido.
+
+Los tiempos deben confirmarse con el responsable de datos, seguridad y
+compliance. No se puede asumir que un plazo corto cumple un requisito legal.
+
+Para Elasticsearch usar ILM:
+
+- Hot: 7 días o según volumen.
+- Warm: 30 días.
+- Cold: si existe y el volumen lo justifica.
+- Delete: al vencer la retención.
+
+Una fase inicial puede comenzar con hot y delete para reducir complejidad.
+
+15. Dashboards mínimos
+----------------------
+
+Dashboard Operación API:
+
+- Requests por minuto.
+- 2xx, 4xx y 5xx por ruta.
+- Latencia p50/p95/p99.
+- Pods con errores.
+- Reinicios de contenedor.
+- Disponibilidad de /api/live.
+- Disponibilidad de /api/ready.
+- Errores de MariaDB.
+- Estado de recursos CPU/memoria.
+
+Dashboard Seguridad:
+
+- Login exitoso y fallido por minuto.
+- Bloqueos activados.
+- IPs o redes con alto fallo.
+- Credenciales internas inválidas.
+- Consumidores internos deshabilitados.
+- Intentos a rutas /internal desde el gateway.
+- Permisos denegados.
+- Cambios de perfil.
+
+Dashboard Nginx:
+
+- Rutas no bloqueadas.
+- Upstream 502/504.
+- Tráfico por gateway.
+- Duración de proxy.
+- Tasa de 404.
+
+Dashboard Kubernetes:
+
+- Pods por estado.
+- OOMKilled y reinicios.
+- CPU y memoria por Deployment.
+- PVC Bound/Pending.
+- Cambios de rollout.
+- Logs de eventos Kubernetes.
+
+16. Alertas mínimas
+-------------------
+
+Alertas iniciales recomendadas:
+
+1. /api/ready devuelve 503 o no hay eventos ready durante 5 minutos.
+2. Tasa de 5xx superior al 5% durante 5 minutos.
+3. Latencia p95 superior a 1 segundo durante 10 minutos.
+4. Tres reinicios de users-api en 10 minutos.
+5. Tasa de login fallido anómala.
+6. Incremento de bloqueos de cuentas.
+7. Intentos persistentes con API Key inválida.
+8. Errores de conexión a MariaDB.
+9. Users-gateway sin respuestas durante 5 minutos.
+10. Elasticsearch indisponible o cola de ingest con crecimiento sostenido.
+11. PVC mariadb pending o sin capacidad.
+12. Uso de disco o heap por encima del umbral acordado.
+
+Las alertas deben enviarse a un canal operativo definido y evitar incluir
+tokens, emails o datos personales en el mensaje.
+
+17. Seguridad y privacidad
+--------------------------
+
+- Usar TLS para recolección y consulta.
+- Autenticar todos los endpoints de Elasticsearch.
+- Aplicar RBAC en Kibana por equipo y entorno.
+- Separar usuarios de operación, desarrollador y auditor.
+- Prohibir cuentas compartidas.
+- Usar API keys de ingest con permisos mínimos.
+- Guardar claves de Elastic en Secret de Kubernetes.
+- No usar credenciales dentro de archivos YAML o Git.
+- No incluir contraseñas ni JWT en URL o cabecera de log.
+- Enmascarar o descartar PII en Logstash/Filebeat.
+- Registrar accesos a Kibana.
+- Crear snapshots cifrados de Elasticsearch si se exige continuidad.
+- Aplicar cifrado y key rotation según las políticas AWS.
+- Auditar cambios en dashboards, alertas e índices.
+- Restringir acceso a índices de seguridad y auditoría.
+
+La configuración existente ya protege secrets mediante Kubernetes Secret. Esta
+práctica debe mantenerse. Los secretos ELK deben agregarse como secrets
+independientes y no combinarse con users-secrets a menos que la política lo
+justifique y exista separación mínima.
+
+18. Escala y desempeño
+----------------------
+
+FastAPI actualmente está fijado en una réplica porque FAILED_LOGINS está en
+memoria. ELK no debe usarse para resolver ni ocultar ese límite.
+
+Antes de escalar users-api:
+
+1. Mover FAILED_LOGINS a Redis o a una base compartida.
+2. Definir consistencia y TTL del bloqueo.
+3. Instrumentar el contador.
+4. Verificar que los eventos de bloqueo sean consistentes.
+
+El volumen de logs puede crecer rápidamente con acceso y registro. Se debe
+medir requests por segundo, tamaño medio por línea y número de índices.
+Filebeat/Elastic Agent debe tener backpressure para no consumir toda la CPU
+o memoria del nodo. FastAPI no debe esperar al envío síncrono de eventos.
+
+Los límites del Deployment son CPU 100m-500m y memoria 128Mi-512Mi. Si se
+añaden OpenTelemetry SDK o métricas locales, deben probarse porque pueden
+aumentar memoria. El despliegue con ELK no debe reducir las garantías actuales
+de /api/ready.
+
+19. Prueba y aceptación
+-----------------------
+
+Se requieren pruebas antes de habilitar ELK:
+
+1. Unitarias existentes de registro, login, perfil y API interna siguen pasando.
+2. Un registro genera exactamente los eventos previstos sin PII sensible.
+3. Un login fallido no registra la contraseña ni el email completo si la
+   política lo prohíbe.
+4. Un login exitoso lleva request_id correlacionado.
+5. La cuenta se bloquea después de tres fallos y aparece un evento bloqueado.
+6. X-API-Key inválida produce el evento y código seguros esperados.
+7. Consumidor deshabilitado produce 403 y evento de seguridad.
+8. Nginx bloquea /internal y el intento aparece como 404.
+9. /api/ready falla cuando MariaDB no está disponible.
+10. Logs llegan a Elasticsearch dentro de un periodo acordado.
+11. Kibana puede filtrar por entorno, namespace y pod.
+12. El índice respeta el data stream y el ILM.
+13. Un volumen de carga no rompe el API ni el recolector.
+14. La caída temporal de Elasticsearch no afecta disponibilidad del API.
+15. Los dashboards muestran latencia y 4xx/5xx.
+16. Las alertas están probadas y llegan al canal configurado.
+17. Se verificó que ningún secreto aparece en Discover o índices.
+
+Comandos locales mínimos para verificar el proyecto antes de instrumentar:
+
+pytest -q
+
+docker compose config
+docker compose up -d
+curl http://localhost/api/health
+
+Comandos Kubernetes mínimos después de un despliegue aprobado:
+
+kubectl get pods,services,pvc -n app-pagos
+kubectl rollout status deployment/users-api -n app-pagos --timeout=10m
+kubectl rollout status deployment/users-gateway -n app-pagos --timeout=10m
+kubectl get endpoints -n app-pagos
+
+La evidencia de ELK debe incluir capturas o exportaciones sanitizadas de
+dashboards, índices, alertas y pruebas de no divulgación. No adjuntar secretos,
+emails reales o API keys.
+
+20. Plan por fases
+------------------
+
+Fase 1, diseño y políticas:
+
+- Confirmar el alcance de ELK: Elastic Stack (Elasticsearch, Logstash y Kibana).
+- Definir PII, retención, roles y responsabilidad.
+- Elegir Elastic Cloud, ECK u OpenSearch.
+- Definir nombres de índices y ECS.
+- Obtener aprobación del equipo de seguridad.
+
+Fase 2, preparación:
+
+- Definir formatos JSON y request ID.
+- Crear ConfigMaps y Secrets de observabilidad.
+- Preparar plantilla ILM.
+- Preparar collectores y pipelines.
+- Preparar test de carga.
+
+Fase 3, instrumentación mínima:
+
+- Agregar logging estructurado a FastAPI.
+- Agregar middleware de request ID.
+- Configurar logging JSON de Nginx.
+- Capturar logs de MaríaDB con política segura.
+- Evitar cambios funcionales en los endpoints.
+
+Fase 4, despliegue en desarrollo:
+
+- Enviar logs a Elasticsearch de laboratorio.
+- Crear dashboards mínimos.
+- Ejecutar pruebas existentes y nuevas.
+- Buscar secretos y PII en índices.
+- Ajustar mapeos y retención.
+
+Fase 5, despliegue en EKS:
+
+- Instalar recolector con recursos limitados.
+- Aplicar RBAC y NetworkPolicy.
+- Validar DaemonSet y backpressure.
+- Verificar rollout de users-api.
+- Confirmar que health checks siguen saludables.
+
+Fase 6, operación:
+
+- Crear alertas.
+- Definir runbooks.
+- Revisar costos y volumen.
+- Ajustar retención.
+- Realizar pruebas de restauración.
+- Crear revisión mensual de PII y permisos.
+
+21. Riesgos y mitigaciones
+--------------------------
+
+Riesgo: logs con PII o passwords.
+Mitigación: allowlist de campos, no loguear cuerpos, pruebas de búsqueda.
+
+Riesgo: Elasticsearch consume demasiada memoria.
+Mitigación: dimensionamiento, heap limitado, almacenamiento gp3, ILM.
+
+Riesgo: ELK afecta latencia o disponibilidad.
+Mitigación: colección asíncrona, backpressure, recolector externo al proceso.
+
+Riesgo: mapeos dinámicos incorrectos.
+Mitigación: componentes de index template antes de producción.
+
+Riesgo: indisponibilidad de Elastic hace fallar FastAPI.
+Mitigación: fail-open del pipeline y nunca bloquear una solicitud al esperar.
+
+Riesgo: retención insuficiente o excesiva.
+Mitigación: aprobación formal de políticas y ILM.
+
+Riesgo: dashboards muestran datos de otro entorno.
+Mitigación: filtrar por environment, namespace y cluster.
+
+Riesgo: logs revelan la huella o el patrón de claves internas.
+Mitigación: solo consumer_id opaco y sin API key.
+
+Riesgo: escalado crea inconsistencias de bloqueo.
+Mitigación: Redis compartido antes de replicas mayores a uno.
+
+Riesgo: Nginx oculta rutas internas pero el DNS sigue siendo alcanzable.
+Mitigación: mantener NetworkPolicy, API Key y permiso interno.
+
+22. Decisiones pendientes
+------------------------
+
+Antes de implementar se deben decidir:
+
+- Elastic Cloud, ECK u OpenSearch.
+- Versión exacta y compatibilidad de componentes.
+- Servicios y endpoints privados disponibles en AWS.
+- Retención por tipo de evento.
+- Campos personales permitidos.
+- Identidad y RBAC para Kibana.
+- Canal de alertas.
+- Uso de métricas y trazas además de logs.
+- Política de conservación de request IDs.
+- Si se incluirán las rutas /api/live y /api/ready en acceso público.
+- Responsable operativo del stack ELK.
+- Presupuesto de almacenamiento y ingest.
+
+23. Archivos relevantes del repositorio
+---------------------------------------
+
+- app/main.py: endpoints, lifespan y health checks.
+- app/security.py: login lockout y JWT.
+- app/deps.py: autenticación interna y permisos.
+- app/config.py: variables de entorno y validaciones.
+- app/database.py: conexión SQLAlchemy.
+- app/models.py: datos personales y contraseña hash.
+- nginx.conf: gateway Docker y bloqueo de rutas internas.
+- k8s/nginx.yaml: gateway EKS y configuración.
+- k8s/fastapi.yaml: Deployment y probes.
+- k8s/mariadb.yaml: StatefulSet y PVC.
+- k8s/configmap.yaml: configuración no sensible.
+- k8s/secret.yaml: plantilla de secretos.
+- k8s/README.md: guía de operación EKS.
+- docker-compose.yml: servicios locales.
+- requirements.txt: dependencias Python.
+- Dockerfile: imagen Uvicorn.
+- tests/test_user_service.py: regresiones funcionales.
+- openapi.json: contrato de la API.
+- .github/workflows/build-ecr.yml: publicación de la imagen.
+
+24. Conclusión
+--------------
+
+El proyecto tiene una base adecuada para ELK porque ya está separado en
+FastAPI, Nginx, MariaDB y Kubernetes, con health checks y servicios internos
+debidamente identificables. Sin embargo, no está preparado para observabilidad
+centralizada porque no existe logging JSON, request correlation, pipelines,
+dashboards, alertas ni retención definida.
+
+La adaptación recomendada consiste en:
+
+1. Mantener el código funcional sin cambios mientras se diseña.
+2. Introducir logging estructurado y request IDs.
+3. Recolectar logs con Elastic Agent/Filebeat desde el nodo o clúster.
+4. Transformar eventos con Logstash o ingest pipelines.
+5. Guardarlos en Elasticsearch con ILM.
+6. Visualizar con Kibana.
+7. Aplicar RBAC, TLS y protección de PII.
+8. Crear alertas y runbooks.
+9. Mantener una sola réplica hasta mover los bloqueos de login a almacenamiento
+   compartido.
+
+Esta adecuación permitirá operar y auditar el microservicio sin incorporar
+datos sensibles innecesarios ni acoplar ELK a la lógica HTTP.

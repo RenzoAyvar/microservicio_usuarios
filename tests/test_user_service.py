@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fastapi import FastAPI
 
 os.environ["DATABASE_URL"] = "sqlite:///./test_app_pagos_usuarios.db"
 os.environ["JWT_SECRET_KEY"] = "test-secret-key"
@@ -44,7 +47,9 @@ from app.database import Base, SessionLocal, engine
 from app.config import Settings, settings, validate_settings
 from app.deps import _load_internal_consumers
 from app.main import app
+from app.logging_config import LOGGER, JsonFormatter
 from app.models import Usuario
+from app.middleware.request_logging import log_http_request, request_id_from_header
 
 
 @pytest.fixture(autouse=True)
@@ -293,6 +298,79 @@ def test_fastapi_lifespan_starts_and_stops() -> None:
     with TestClient(app) as lifecycle_client:
         response = lifecycle_client.get("/api/live")
     assert response.status_code == 200
+
+
+def test_request_id_is_returned_and_invalid_values_are_replaced(
+    client: TestClient,
+) -> None:
+    generated_response = client.get("/api/live")
+    assert generated_response.status_code == 200
+    assert len(generated_response.headers["X-Request-ID"]) == 36
+
+    response = client.get("/api/live", headers={"X-Request-ID": "trace:request-42"})
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "trace:request-42"
+
+    generated = request_id_from_header("not a valid id")
+    assert generated != "not a valid id"
+    assert len(generated) == 36
+
+
+def test_request_logs_are_json_and_do_not_include_credentials(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = next(handler for handler in LOGGER.handlers if isinstance(handler.formatter, JsonFormatter))
+    stream = io.StringIO()
+    monkeypatch.setattr(handler, "stream", stream)
+
+    response = client.post(
+        "/api/auth/login",
+        headers={"X-Request-ID": "safe-correlation-id"},
+        json={"email": "private-user@example.com", "password": "NeverLogThisPassword1"},
+    )
+    assert response.status_code == 401
+
+    entries = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert any(
+        entry["event"] == "authentication_failed"
+        and entry["request_id"] == "safe-correlation-id"
+        and entry["reason"] == "invalid_credentials"
+        for entry in entries
+    )
+    assert any(
+        entry["event"] == "http_request_completed"
+        and entry["status_code"] == 401
+        and entry["endpoint"] == "/api/auth/login"
+        for entry in entries
+    )
+    assert "private-user@example.com" not in stream.getvalue()
+    assert "NeverLogThisPassword1" not in stream.getvalue()
+
+
+def test_unhandled_exception_is_logged_and_returns_correlation_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = next(handler for handler in LOGGER.handlers if isinstance(handler.formatter, JsonFormatter))
+    stream = io.StringIO()
+    monkeypatch.setattr(handler, "stream", stream)
+    test_app = FastAPI()
+    test_app.middleware("http")(log_http_request)
+
+    @test_app.get("/failure")
+    def failure() -> None:
+        raise RuntimeError("sensitive exception details")
+
+    with TestClient(test_app, raise_server_exceptions=False) as test_client:
+        response = test_client.get("/failure")
+
+    assert response.status_code == 500
+    assert response.text == "Internal Server Error"
+    assert response.headers["X-Request-ID"]
+    entry = json.loads(stream.getvalue().splitlines()[0])
+    assert entry["event"] == "http_request_failed"
+    assert entry["exception_type"] == "RuntimeError"
+    assert "sensitive exception details" not in stream.getvalue()
 
 
 def test_internal_api_key_fingerprint_must_be_valid() -> None:

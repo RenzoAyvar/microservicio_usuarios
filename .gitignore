@@ -4,6 +4,7 @@ __pycache__/
 *.pyd
 *.db
 .env
+observability/elk/.env
 .venv/
 .pytest_cache/
 k8s/*.rendered.yaml

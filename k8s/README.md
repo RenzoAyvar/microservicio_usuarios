@@ -8,6 +8,12 @@ HTTPS es responsabilidad de la infraestructura central.
 No ejecutar estas instrucciones durante una revisión local del repositorio.
 Los comandos de esta guía son para una futura operación autorizada.
 
+La integración opcional de ELK/Filebeat y sus manifiestos están documentados
+en [observability/README.md](../observability/README.md). Filebeat requiere
+acceso privado a una instancia Elasticsearch previamente aprobada; no crea
+infraestructura AWS y no debe desplegarse hasta configurar endpoint, Secret,
+Security Group y permisos operativos.
+
 ## CORS
 
 `CORS_ORIGINS` en `configmap.yaml` contiene `http://localhost:3000` únicamente

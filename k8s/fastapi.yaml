@@ -28,6 +28,15 @@ spec:
             - name: APP_ENV
               value: "production"
 
+            - name: SERVICE_NAME
+              value: "microservicio-usuarios"
+
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: users-config
+                  key: LOG_LEVEL
+
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
